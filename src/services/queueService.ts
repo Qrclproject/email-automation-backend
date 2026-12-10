@@ -1,4 +1,4 @@
-import { Queue } from 'bullmq';
+import { Queue, QueueEvents } from 'bullmq';
 import IORedis from 'ioredis';
 
 // Use the full REDIS_URL provided by Coolify
@@ -7,6 +7,7 @@ const connection = new IORedis(process.env.REDIS_URL as string, {
 });
 
 export const emailQueue = new Queue('email-sending', { connection });
+export const queueEvents = new QueueEvents('email-sending', { connection }); // <-- ADDED
 
 export const addEmailsToQueue = async (
   campaignId: string, 

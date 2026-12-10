@@ -8,7 +8,8 @@ import {
   checkInAttendee,
   appendRecipients,
   resetCheckIn,
-  retryRecipient // <-- Imported the new controller
+  retryRecipient,
+  sendManualEmail // <-- Imported the new manual send function
 } from '../controllers/campaignController';
 import { protect } from '../middlewares/authMiddleware';
 
@@ -29,10 +30,15 @@ router.route('/:id/reset-checkin')
 router.route('/:id/recipients')
   .post(protect, appendRecipients);
 
-// Retry Single Recipient Route
+// Retry Single Recipient Route (Adds to queue)
 router.route('/:id/retry-recipient')
-  .post(protect, retryRecipient); // <-- Added the new route
+  .post(protect, retryRecipient);
 
+// Send Manual Route (Bypasses queue, sends immediately)
+router.route('/:id/send-manual')
+  .post(protect, sendManualEmail);
+
+// Standard CRUD routes
 router.route('/:id')
   .get(protect, getCampaignById)
   .put(protect, updateCampaign)

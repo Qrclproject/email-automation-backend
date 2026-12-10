@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import Campaign from '../models/Campaign';
 import Account from '../models/Account';
-import { addEmailsToQueue } from '../services/queueService';
+import { addEmailsToQueue, emailQueue, queueEvents } from '../services/queueService';
 
 export const getCampaigns = async (req: Request, res: Response) => {
   try {
@@ -163,7 +163,7 @@ export const checkInAttendee = async (req: Request, res: Response) => {
 export const resetCheckIn = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { email } = req.body;
+    const { email } = req.body; 
 
     if (!email) {
       return res.status(400).json({ message: 'Recipient email is required to reset check-in.' });
@@ -197,7 +197,7 @@ export const resetCheckIn = async (req: Request, res: Response) => {
   }
 };
 
-// --- NEW: RETRY RECIPIENT ---
+// --- QUEUE RETRY RECIPIENT ---
 export const retryRecipient = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -210,13 +210,11 @@ export const retryRecipient = async (req: Request, res: Response) => {
     const campaign = await Campaign.findById(id);
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
-    // Ensure we have a valid sender account
     const account = await Account.findOne({ email: campaign.senderAccount });
     if (!account || !account.refreshToken) {
       return res.status(400).json({ message: 'Sender account missing or token invalid. Cannot retry.' });
     }
 
-    // Find the recipient
     const recipientIndex = campaign.recipients.findIndex((r: any) => {
       return Object.values(r.data).some(
         (val) => String(val).trim().toLowerCase() === email.trim().toLowerCase()
@@ -229,22 +227,20 @@ export const retryRecipient = async (req: Request, res: Response) => {
 
     const recipient = campaign.recipients[recipientIndex];
 
-    // If the recipient previously failed, decrement the failed counter
+    // Decrement failed counter if it failed previously
     if (recipient.status === 'Failed') {
       campaign.failedCount = Math.max(0, (campaign.failedCount || 0) - 1);
     }
 
-    // Reset the recipient's status
     campaign.recipients[recipientIndex].status = 'Pending';
     campaign.recipients[recipientIndex].error = null;
     
     campaign.markModified('recipients');
     await campaign.save();
 
-    // Re-queue just this single recipient
     await addEmailsToQueue(
       campaign._id.toString(),
-      [campaign.recipients[recipientIndex]], // Pass only this specific recipient
+      [campaign.recipients[recipientIndex]], 
       campaign.subject,
       campaign.emailBody,
       account.email,
@@ -253,6 +249,82 @@ export const retryRecipient = async (req: Request, res: Response) => {
     );
 
     res.status(200).json({ success: true, message: 'Recipient re-queued successfully' });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// --- SEND MANUALLY (BYPASS QUEUE WAIT) ---
+export const sendManualEmail = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ message: 'Recipient email is required.' });
+    }
+
+    const campaign = await Campaign.findById(id);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
+
+    const account = await Account.findOne({ email: campaign.senderAccount });
+    if (!account || !account.refreshToken) {
+      return res.status(400).json({ message: 'Sender account missing or token invalid. Cannot send.' });
+    }
+
+    const recipientIndex = campaign.recipients.findIndex((r: any) => {
+      return Object.values(r.data).some(
+        (val) => String(val).trim().toLowerCase() === email.trim().toLowerCase()
+      );
+    });
+
+    if (recipientIndex === -1) {
+      return res.status(404).json({ message: 'Recipient not found in this campaign.' });
+    }
+
+    const recipient = campaign.recipients[recipientIndex];
+
+    // Reset status if it failed previously
+    if (recipient.status === 'Failed') {
+      campaign.failedCount = Math.max(0, (campaign.failedCount || 0) - 1);
+    }
+    campaign.recipients[recipientIndex].status = 'Pending';
+    campaign.recipients[recipientIndex].error = null;
+    campaign.markModified('recipients');
+    await campaign.save();
+
+    // Push to queue with HIGHEST priority (1)
+    const jobData = {
+      recipientData: recipient.data,
+      subject: campaign.subject,
+      body: campaign.emailBody,
+      senderEmail: account.email,
+      refreshToken: account.refreshToken,
+      campaignId: campaign._id.toString(),
+      variableMappings: campaign.variableMappings || {},
+    };
+
+    const job = await emailQueue.add('email-sending', jobData, {
+      priority: 1, // High priority forces it to the front of the line
+      attempts: 1, // Only try once for manual send
+    });
+
+    // Wait for the worker to finish this specific job
+    try {
+      await job.waitUntilFinished(queueEvents);
+      
+      // Fetch the updated campaign to return fresh data to the frontend
+      const updatedCampaign = await Campaign.findById(id);
+      res.status(200).json({ success: true, message: 'Email sent manually!', campaign: updatedCampaign });
+    } catch (jobError: any) {
+      // The worker threw an error (e.g., invalid_grant)
+      const updatedCampaign = await Campaign.findById(id);
+      res.status(500).json({ 
+        message: jobError.message || 'Worker failed to send email.', 
+        campaign: updatedCampaign 
+      });
+    }
+
   } catch (error: any) {
     res.status(500).json({ message: error.message });
   }
