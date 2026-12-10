@@ -199,7 +199,7 @@ export const resetCheckIn = async (req: Request, res: Response) => {
   }
 };
 
-// --- QUEUE RETRY RECIPIENT ---
+// --- SINGLE QUEUE RETRY RECIPIENT ---
 export const retryRecipient = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -255,7 +255,7 @@ export const retryRecipient = async (req: Request, res: Response) => {
   }
 };
 
-// --- SEND MANUALLY (BYPASS QUEUE WAIT) ---
+// --- SINGLE SEND MANUALLY (BYPASS QUEUE WAIT) ---
 export const sendManualEmail = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -321,6 +321,137 @@ export const sendManualEmail = async (req: Request, res: Response) => {
       });
     }
 
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// --- BULK QUEUE RETRY ---
+export const bulkRetryRecipients = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { emails } = req.body; // Array of strings
+
+    if (!emails || !Array.isArray(emails) || emails.length === 0) {
+      return res.status(400).json({ message: 'No emails provided.' });
+    }
+
+    const campaign = await Campaign.findById(id);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
+
+    const account = await Account.findOne({ email: campaign.senderAccount });
+    if (!account || !account.refreshToken) {
+      return res.status(400).json({ message: 'Sender account missing or token invalid.' });
+    }
+
+    const recipientsToQueue: any[] = [];
+    let removedFailedCount = 0;
+
+    emails.forEach(email => {
+      const index = campaign.recipients.findIndex((r: any) => 
+        Object.values(r.data).some((val) => String(val).trim().toLowerCase() === email.trim().toLowerCase())
+      );
+      
+      if (index !== -1) {
+        const recipient = campaign.recipients[index];
+        // Only queue if it's Pending or Failed
+        if (recipient.status === 'Pending' || recipient.status === 'Failed' || !recipient.status) {
+          if (recipient.status === 'Failed') removedFailedCount++;
+          campaign.recipients[index].status = 'Pending';
+          campaign.recipients[index].error = null;
+          recipientsToQueue.push(campaign.recipients[index]);
+        }
+      }
+    });
+
+    if (recipientsToQueue.length === 0) {
+      return res.status(400).json({ message: 'No valid pending or failed recipients selected.' });
+    }
+
+    campaign.failedCount = Math.max(0, (campaign.failedCount || 0) - removedFailedCount);
+    campaign.markModified('recipients');
+    await campaign.save();
+
+    await addEmailsToQueue(
+      campaign._id.toString(),
+      recipientsToQueue,
+      campaign.subject,
+      campaign.emailBody,
+      account.email,
+      account.refreshToken,
+      campaign.variableMappings || {}
+    );
+
+    res.status(200).json({ success: true, message: `Queued ${recipientsToQueue.length} emails.` });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// --- BULK SEND MANUALLY (HIGH PRIORITY) ---
+export const bulkSendManual = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { emails } = req.body;
+
+    if (!emails || !Array.isArray(emails) || emails.length === 0) {
+      return res.status(400).json({ message: 'No emails provided.' });
+    }
+
+    const campaign = await Campaign.findById(id);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
+
+    const account = await Account.findOne({ email: campaign.senderAccount });
+    if (!account || !account.refreshToken) {
+      return res.status(400).json({ message: 'Sender account missing or token invalid.' });
+    }
+
+    const jobsToAdd: any[] = [];
+    let removedFailedCount = 0;
+
+    emails.forEach(email => {
+      const index = campaign.recipients.findIndex((r: any) => 
+        Object.values(r.data).some((val) => String(val).trim().toLowerCase() === email.trim().toLowerCase())
+      );
+      
+      if (index !== -1) {
+        const recipient = campaign.recipients[index];
+        if (recipient.status === 'Pending' || recipient.status === 'Failed' || !recipient.status) {
+          if (recipient.status === 'Failed') removedFailedCount++;
+          campaign.recipients[index].status = 'Pending';
+          campaign.recipients[index].error = null;
+
+          jobsToAdd.push({
+            name: `send-email-${campaign._id}`,
+            data: {
+              recipientData: recipient.data,
+              subject: campaign.subject,
+              body: campaign.emailBody,
+              senderEmail: account.email,
+              refreshToken: account.refreshToken,
+              campaignId: campaign._id.toString(),
+              variableMappings: campaign.variableMappings || {},
+            },
+            opts: {
+              priority: 1, // High Priority
+              attempts: 1,
+            },
+          });
+        }
+      }
+    });
+
+    if (jobsToAdd.length === 0) {
+      return res.status(400).json({ message: 'No valid pending or failed recipients selected.' });
+    }
+
+    campaign.failedCount = Math.max(0, (campaign.failedCount || 0) - removedFailedCount);
+    campaign.markModified('recipients');
+    await campaign.save();
+
+    await emailQueue.addBulk(jobsToAdd);
+
+    res.status(200).json({ success: true, message: `Sending ${jobsToAdd.length} emails immediately.` });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
   }

@@ -9,7 +9,9 @@ import {
   appendRecipients,
   resetCheckIn,
   retryRecipient,
-  sendManualEmail // <-- Imported the new manual send function
+  sendManualEmail,
+  bulkRetryRecipients,
+  bulkSendManual
 } from '../controllers/campaignController';
 import { protect } from '../middlewares/authMiddleware';
 
@@ -37,6 +39,13 @@ router.route('/:id/retry-recipient')
 // Send Manual Route (Bypasses queue, sends immediately)
 router.route('/:id/send-manual')
   .post(protect, sendManualEmail);
+
+// Bulk Actions Routes
+router.route('/:id/bulk-retry')
+  .post(protect, bulkRetryRecipients);
+
+router.route('/:id/bulk-send-manual')
+  .post(protect, bulkSendManual);
 
 // Standard CRUD routes
 router.route('/:id')
