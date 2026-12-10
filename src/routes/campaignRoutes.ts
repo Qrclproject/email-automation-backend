@@ -7,7 +7,8 @@ import {
   deleteCampaign,
   checkInAttendee,
   appendRecipients,
-  resetCheckIn // <-- Import
+  resetCheckIn,
+  retryRecipient // <-- Imported the new controller
 } from '../controllers/campaignController';
 import { protect } from '../middlewares/authMiddleware';
 
@@ -22,11 +23,15 @@ router.route('/:id/checkin')
   .post(protect, checkInAttendee);
 
 router.route('/:id/reset-checkin')
-  .post(protect, resetCheckIn); // <-- Add reset route
+  .post(protect, resetCheckIn); 
 
 // Append Recipients Route
 router.route('/:id/recipients')
   .post(protect, appendRecipients);
+
+// Retry Single Recipient Route
+router.route('/:id/retry-recipient')
+  .post(protect, retryRecipient); // <-- Added the new route
 
 router.route('/:id')
   .get(protect, getCampaignById)

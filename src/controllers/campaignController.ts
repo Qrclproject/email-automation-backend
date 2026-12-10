@@ -159,11 +159,11 @@ export const checkInAttendee = async (req: Request, res: Response) => {
   }
 };
 
-// --- NEW: RESET CHECK-IN ---
+// --- RESET CHECK-IN ---
 export const resetCheckIn = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { email } = req.body; // Use email as the unique identifier
+    const { email } = req.body;
 
     if (!email) {
       return res.status(400).json({ message: 'Recipient email is required to reset check-in.' });
@@ -174,7 +174,6 @@ export const resetCheckIn = async (req: Request, res: Response) => {
       return res.status(404).json({ message: 'Campaign not found' });
     }
 
-    // Find the recipient by checking if any column matches the email
     const recipientIndex = campaign.recipients.findIndex((r: any) => {
       return Object.values(r.data).some(
         (val) => String(val).trim().toLowerCase() === email.trim().toLowerCase()
@@ -185,7 +184,6 @@ export const resetCheckIn = async (req: Request, res: Response) => {
       return res.status(404).json({ message: 'Recipient not found.' });
     }
 
-    // Reset the flags
     campaign.recipients[recipientIndex].checkedIn = false;
     campaign.recipients[recipientIndex].checkedInAt = null;
 
@@ -194,6 +192,67 @@ export const resetCheckIn = async (req: Request, res: Response) => {
 
     res.status(200).json({ message: 'Check-in reset successfully', campaign });
 
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// --- NEW: RETRY RECIPIENT ---
+export const retryRecipient = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ message: 'Recipient email is required to retry.' });
+    }
+
+    const campaign = await Campaign.findById(id);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
+
+    // Ensure we have a valid sender account
+    const account = await Account.findOne({ email: campaign.senderAccount });
+    if (!account || !account.refreshToken) {
+      return res.status(400).json({ message: 'Sender account missing or token invalid. Cannot retry.' });
+    }
+
+    // Find the recipient
+    const recipientIndex = campaign.recipients.findIndex((r: any) => {
+      return Object.values(r.data).some(
+        (val) => String(val).trim().toLowerCase() === email.trim().toLowerCase()
+      );
+    });
+
+    if (recipientIndex === -1) {
+      return res.status(404).json({ message: 'Recipient not found in this campaign.' });
+    }
+
+    const recipient = campaign.recipients[recipientIndex];
+
+    // If the recipient previously failed, decrement the failed counter
+    if (recipient.status === 'Failed') {
+      campaign.failedCount = Math.max(0, (campaign.failedCount || 0) - 1);
+    }
+
+    // Reset the recipient's status
+    campaign.recipients[recipientIndex].status = 'Pending';
+    campaign.recipients[recipientIndex].error = null;
+    
+    campaign.markModified('recipients');
+    await campaign.save();
+
+    // Re-queue just this single recipient
+    await addEmailsToQueue(
+      campaign._id.toString(),
+      [campaign.recipients[recipientIndex]], // Pass only this specific recipient
+      campaign.subject,
+      campaign.emailBody,
+      account.email,
+      account.refreshToken,
+      campaign.variableMappings || {}
+    );
+
+    res.status(200).json({ success: true, message: 'Recipient re-queued successfully' });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
   }

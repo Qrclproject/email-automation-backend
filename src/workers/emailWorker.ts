@@ -3,7 +3,7 @@ import IORedis from 'ioredis';
 import { google } from 'googleapis';
 import { createOAuth2Client } from '../services/googleAuthService';
 import Campaign from '../models/Campaign';
-import Account from '../models/Account'; // <-- ADDED IMPORT
+import Account from '../models/Account'; 
 import QRCode from 'qrcode';
 import sharp from 'sharp';
 import axios from 'axios';
@@ -140,7 +140,6 @@ export const emailWorker = new Worker(
       if (!account) throw new Error(`Account ${senderEmail} not found in database.`);
 
       if (account.sentToday >= account.dailyLimit) {
-        // Pause the campaign if the limit is reached
         await Campaign.findByIdAndUpdate(campaignId, { status: 'Paused' });
         throw new Error(`Daily sending limit reached for ${senderEmail}. Campaign paused.`);
       }
@@ -148,6 +147,8 @@ export const emailWorker = new Worker(
 
       let finalBody = replaceVariables(body, recipientData, variableMappings || {});
       const finalSubject = replaceVariables(subject, recipientData, variableMappings || {});
+
+      let generatedImageUrl: string | null = null; // <-- ADDED: Store image URL for DB
 
       // --- IMAGE COMPOSITING LOGIC ---
       if (campaign.template && campaign.template.imageUrl && campaign.template.qrPosition) {
@@ -159,7 +160,7 @@ export const emailWorker = new Worker(
 
         const compositeLayers: sharp.OverlayOptions[] = [];
 
-        // 2. Generate and Add QR Code (WITH SMART FALLBACKS)
+        // 2. Generate and Add QR Code
         let qrPayload = 'https://qrcodeng.com';
 
         if (template.qrDataField) {
@@ -217,10 +218,10 @@ export const emailWorker = new Worker(
 
         // 5. Upload final image to MinIO
         const mergedFileName = `merged/${campaignId}-${toEmail}-${Date.now()}.png`;
-        const finalImageUrl = await uploadFileToMinio(compositeBuffer, mergedFileName, 'image/png');
+        generatedImageUrl = await uploadFileToMinio(compositeBuffer, mergedFileName, 'image/png'); // <-- CHANGED: removed const
 
         // 6. Replace background URL in email HTML
-        finalBody = finalBody.split(template.imageUrl).join(finalImageUrl);
+        finalBody = finalBody.split(template.imageUrl).join(generatedImageUrl);
       }
       // -------------------------------
 
@@ -273,9 +274,20 @@ export const emailWorker = new Worker(
         const status = processed >= total ? 'Completed' : 'Sending';
 
         await Campaign.findByIdAndUpdate(campaignId, { $set: { progress, status } });
+        
+        // --- UPDATE RECIPIENT RECORD WITH STATUS AND IMAGE URL ---
+        const updateFields: any = { 
+          "recipients.$.status": "Sent", 
+          "recipients.$.sentAt": new Date() 
+        };
+
+        if (generatedImageUrl) {
+          updateFields["recipients.$.generatedImageUrl"] = generatedImageUrl;
+        }
+
         await Campaign.updateOne(
           { _id: campaignId, "recipients.data": recipientData },
-          { $set: { "recipients.$.status": "Sent", "recipients.$.sentAt": new Date() } }
+          { $set: updateFields }
         );
       }
 
