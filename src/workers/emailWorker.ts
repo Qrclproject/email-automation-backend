@@ -4,6 +4,7 @@ import { google } from 'googleapis';
 import { createOAuth2Client } from '../services/googleAuthService';
 import Campaign from '../models/Campaign';
 import Account from '../models/Account'; 
+import SystemSettings from '../models/SystemSettings'; // <-- NEW IMPORT
 import QRCode from 'qrcode';
 import sharp from 'sharp';
 import axios from 'axios';
@@ -127,6 +128,24 @@ export const emailWorker = new Worker(
   async (job) => {
     const { recipientData, subject, body, senderEmail, refreshToken, campaignId, variableMappings } = job.data;
 
+    // --- DYNAMIC SPEED CONTROL (COMMAND CENTER) ---
+    const settings = await SystemSettings.findOne();
+    if (settings) {
+      if (settings.isGloballyPaused) {
+        // If paused, delay the job by 10 seconds and put it back in the queue
+        await job.moveToDelayed(Date.now() + 10000, job.token);
+        throw new Error('Queue globally paused. Delaying job.');
+      }
+      
+      // Calculate delay per email based on Batch Size and Interval
+      // e.g. 30 seconds / 25 emails = 1.2 seconds delay per email
+      const delayMs = (settings.intervalSeconds / settings.batchSize) * 1000;
+      if (delayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+    // ------------------------------------------------
+
     const toEmail = recipientData.email || recipientData['Email Address'] || recipientData['Email'] || recipientData['email address'] || recipientData['email'];
 
     if (!toEmail) throw new Error(`No email column mapped. Columns: ${Object.keys(recipientData).join(', ')}`);
@@ -148,15 +167,23 @@ export const emailWorker = new Worker(
       let finalBody = replaceVariables(body, recipientData, variableMappings || {});
       const finalSubject = replaceVariables(subject, recipientData, variableMappings || {});
 
-      let generatedImageUrl: string | null = null; // <-- ADDED: Store image URL for DB
+      let generatedImageUrl: string | null = null; 
 
       // --- IMAGE COMPOSITING LOGIC ---
       if (campaign.template && campaign.template.imageUrl && campaign.template.qrPosition) {
         const template = campaign.template;
 
         // 1. Download background image
-        const bgRes = await axios.get(template.imageUrl, { responseType: 'arraybuffer' });
-        const bgBuffer = Buffer.from(bgRes.data, 'binary');
+        let bgBuffer: Buffer;
+        try {
+          const bgRes = await axios.get(template.imageUrl, { responseType: 'arraybuffer' });
+          bgBuffer = Buffer.from(bgRes.data, 'binary');
+        } catch (err: any) {
+          if (err.response && err.response.status === 404) {
+            throw new Error(`Template background image is missing (404). Please recreate the design template.`);
+          }
+          throw new Error(`Failed to download template image: ${err.message}`);
+        }
 
         const compositeLayers: sharp.OverlayOptions[] = [];
 
@@ -218,7 +245,7 @@ export const emailWorker = new Worker(
 
         // 5. Upload final image to MinIO
         const mergedFileName = `merged/${campaignId}-${toEmail}-${Date.now()}.png`;
-        generatedImageUrl = await uploadFileToMinio(compositeBuffer, mergedFileName, 'image/png'); // <-- CHANGED: removed const
+        generatedImageUrl = await uploadFileToMinio(compositeBuffer, mergedFileName, 'image/png');
 
         // 6. Replace background URL in email HTML
         finalBody = finalBody.split(template.imageUrl).join(generatedImageUrl);
@@ -275,7 +302,6 @@ export const emailWorker = new Worker(
 
         await Campaign.findByIdAndUpdate(campaignId, { $set: { progress, status } });
         
-        // --- UPDATE RECIPIENT RECORD WITH STATUS AND IMAGE URL ---
         const updateFields: any = { 
           "recipients.$.status": "Sent", 
           "recipients.$.sentAt": new Date() 
@@ -320,7 +346,8 @@ export const emailWorker = new Worker(
   },
   {
     connection,
-    limiter: { max: 5, duration: 5000 }
+    // Removed the hardcoded limiter so the dynamic delay can take over
+    concurrency: 5 // Allows up to 5 jobs to be "processing" at once, but they will stagger themselves based on the delay
   }
 );
 

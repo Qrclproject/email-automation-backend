@@ -3,6 +3,7 @@ import Campaign from '../models/Campaign';
 import Account from '../models/Account';
 import { addEmailsToQueue, emailQueue, queueEvents } from '../services/queueService';
 
+import SystemSettings from '../models/SystemSettings'; // <-- NEW IMPORT
 export const getCampaigns = async (req: Request, res: Response) => {
   try {
     const campaigns = await Campaign.find().sort({ createdAt: -1 });
@@ -387,7 +388,58 @@ export const bulkRetryRecipients = async (req: Request, res: Response) => {
     res.status(500).json({ message: error.message });
   }
 };
+export const getSystemSettings = async (req: Request, res: Response) => {
+  try {
+    let settings = await SystemSettings.findOne();
+    if (!settings) {
+      // Create default settings if none exist
+      settings = await SystemSettings.create({ batchSize: 25, intervalSeconds: 30, isGloballyPaused: false });
+    }
+    res.json(settings);
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
 
+export const updateSystemSettings = async (req: Request, res: Response) => {
+  try {
+    const { batchSize, intervalSeconds } = req.body;
+    let settings = await SystemSettings.findOne();
+    if (!settings) settings = new SystemSettings();
+    
+    if (batchSize !== undefined) settings.batchSize = batchSize;
+    if (intervalSeconds !== undefined) settings.intervalSeconds = intervalSeconds;
+    
+    await settings.save();
+    res.json(settings);
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+export const toggleQueueStatus = async (req: Request, res: Response) => {
+  try {
+    const { pause } = req.body; // boolean
+    
+    let settings = await SystemSettings.findOne();
+    if (!settings) settings = new SystemSettings();
+    
+    settings.isGloballyPaused = pause;
+    await settings.save();
+
+    if (pause) {
+      await emailQueue.pause(); // Pauses BullMQ globally
+      await Campaign.updateMany({ status: 'Sending' }, { status: 'Paused' });
+    } else {
+      await emailQueue.resume(); // Resumes BullMQ globally
+      await Campaign.updateMany({ status: 'Paused' }, { status: 'Sending' });
+    }
+
+    res.json({ success: true, isGloballyPaused: pause });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
 // --- BULK SEND MANUALLY (HIGH PRIORITY) ---
 export const bulkSendManual = async (req: Request, res: Response) => {
   try {
